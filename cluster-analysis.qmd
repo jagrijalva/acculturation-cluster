@@ -1,0 +1,885 @@
+---
+title: "Comparative cluster analysis"
+subtitle: "Latino National Survey, 2006"
+author: "Jessala A. Grijalva"
+format:
+  pdf:
+    pdf-engine: xelatex
+    keep-tex: false
+    geometry: margin=0.85in
+    fig-pos: H
+execute:
+  echo: false
+  warning: true
+  message: false
+  cache: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+packages <- c("here", "dplyr", "tidyr", "mice", "stringr", "tibble",
+              "knitr", "ggplot2", "mclust", "cluster", "e1071", "dbscan", "fpc")
+needed <- c("pacman", "scales", "rmarkdown", packages)
+missing_packages <- setdiff(needed, rownames(installed.packages()))
+if (length(missing_packages)) {
+  stop("Install the missing packages first: ", paste(missing_packages, collapse = ", "))
+}
+pacman::p_load(char = packages, install = FALSE, update = FALSE)
+imputation_seed <- 500L
+raw_path <- here::here("data", "raw", "20862-0003-Data.rda")
+knitr::opts_chunk$set(fig.align = "center", out.width = "95%", dpi = 300)
+```
+
+```{r}
+#| label: input-file
+if (!file.exists(raw_path)) {
+  stop(
+    "The LNS data file was not found at: ",
+    raw_path,
+    "\nDownload ICPSR Study 20862 and place 20862-0003-Data.rda in data/raw/.",
+    call. = FALSE
+  )
+}
+
+raw_environment <- new.env(parent = emptyenv())
+loaded_objects <- load(raw_path, envir = raw_environment)
+expected_object <- "da20862.0003"
+
+if (!expected_object %in% loaded_objects) {
+  stop(
+    "The raw file does not contain the expected object '",
+    expected_object,
+    "'. Objects found: ",
+    paste(loaded_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+lns_raw <- raw_environment[[expected_object]]
+rm(raw_environment)
+
+required_raw_variables <- c(
+  "BORNUS",
+  "NATUSCIT",
+  "PARBORN",
+  "AMERICAN",
+  "RGIDENT",
+  "LAIDENT",
+  "KEEPSPAN",
+  "DISTINCT",
+  "LEARNENG",
+  "BLEND",
+  "VOTEPRES",
+  "NONVPRES",
+  "SAYSO",
+  "INCSUPP",
+  "HEALTH",
+  "DREAMACT",
+  "AGE",
+  "RACE1",
+  "HHINC"
+)
+
+missing_raw_variables <- setdiff(required_raw_variables, names(lns_raw))
+
+if (length(missing_raw_variables) > 0L) {
+  stop(
+    "The raw data are missing required variables: ",
+    paste(missing_raw_variables, collapse = ", "),
+    call. = FALSE
+  )
+}
+```
+
+## Sample and indicators
+
+```{r}
+#| label: construct-sample
+
+lns_sample <- lns_raw %>%
+  dplyr::mutate(CASE_ID = dplyr::row_number()) %>%
+  dplyr::filter(
+    BORNUS %in% c("(1) Mainland US", "(2) Puerto Rico") |
+      NATUSCIT == "(1) YES"
+  ) %>%
+  dplyr::transmute(
+    CASE_ID,
+    BORNUS,
+    NATUSCIT,
+    PARBORN,
+    AMERICAN_raw = AMERICAN,
+    RGIDENT_raw = RGIDENT,
+    LAIDENT_raw = LAIDENT,
+    KEEPSPAN_raw = KEEPSPAN,
+    DISTINCT_raw = DISTINCT,
+    LEARNENG_raw = LEARNENG,
+    BLEND_raw = BLEND,
+    VOTEPRES_raw = VOTEPRES,
+    NONVPRES_raw = NONVPRES,
+    SAYSO_raw = SAYSO,
+    INCSUPP_raw = INCSUPP,
+    HEALTH_raw = HEALTH,
+    DREAMACT_raw = DREAMACT,
+    AGE,
+    RACE1,
+    HHINC_raw = HHINC
+  )
+
+if (nrow(lns_sample) == 0L) {
+  stop(
+    "The eligibility criteria returned no observations. Inspect the raw labels ",
+    "for BORNUS and NATUSCIT.",
+    call. = FALSE
+  )
+}
+
+if (anyDuplicated(lns_sample$CASE_ID)) {
+  stop("CASE_ID is not unique after sample construction.", call. = FALSE)
+}
+```
+
+```{r}
+#| label: generational-status
+
+lns_sample <- lns_sample %>%
+  dplyr::mutate(
+    GEN_STATUS = dplyr::case_when(
+      BORNUS == "(3) Some other country" ~ "First generation",
+      BORNUS %in% c("(1) Mainland US", "(2) Puerto Rico") &
+        PARBORN != "(2) Both parents born in the U.S." ~ "Second generation",
+      BORNUS %in% c("(1) Mainland US", "(2) Puerto Rico") &
+        PARBORN == "(2) Both parents born in the U.S." ~
+          "Third generation or later",
+      TRUE ~ NA_character_
+    ),
+    GEN_STATUS = factor(
+      GEN_STATUS,
+      levels = c(
+        "First generation",
+        "Second generation",
+        "Third generation or later"
+      )
+    )
+  ) %>%
+  dplyr::filter(!is.na(GEN_STATUS))
+
+stopifnot(nrow(lns_sample) == 4785L)
+sample_composition <- lns_sample %>%
+  dplyr::count(GEN_STATUS, .drop = FALSE, name = "respondents") %>%
+  dplyr::mutate(
+    percent = 100 * respondents / sum(respondents),
+    GEN_STATUS = tidyr::replace_na(
+      as.character(GEN_STATUS),
+      "Insufficient information"
+    )
+  )
+
+knitr::kable(
+  sample_composition,
+  digits = 1,
+  caption = "Generational composition of the analytical sample.",
+  col.names = c("Generational status", "Respondents", "Percent"),
+  booktabs = TRUE
+)
+```
+
+```{r}
+#| label: recode-indicators
+
+extract_lns_code <- function(x) {
+  text <- as.character(x)
+  code <- stringr::str_match(text, "^\\s*\\((\\d+)\\)")[, 2]
+  suppressWarnings(as.numeric(code))
+}
+
+vote_preference_code <- dplyr::coalesce(
+  extract_lns_code(lns_sample$VOTEPRES_raw),
+  extract_lns_code(lns_sample$NONVPRES_raw)
+)
+
+lns_indicators <- lns_sample %>%
+  dplyr::transmute(
+    CASE_ID,
+    GEN_STATUS,
+    AMERICAN = extract_lns_code(AMERICAN_raw),
+    RGIDENT = extract_lns_code(RGIDENT_raw),
+    LAIDENT = extract_lns_code(LAIDENT_raw),
+    KEEPSPAN = extract_lns_code(KEEPSPAN_raw),
+    DISTINCT = extract_lns_code(DISTINCT_raw),
+    LEARNENG = extract_lns_code(LEARNENG_raw),
+    BLEND = extract_lns_code(BLEND_raw),
+    VOTE_PREF = dplyr::case_when(
+      vote_preference_code == 1 ~ 1,
+      vote_preference_code %in% c(3, 4) ~ 2,
+      vote_preference_code == 2 ~ 3,
+      TRUE ~ NA_real_
+    ),
+    SAYSO = 5 - extract_lns_code(SAYSO_raw),
+    INCSUPP = extract_lns_code(INCSUPP_raw),
+    HEALTH = extract_lns_code(HEALTH_raw),
+    DREAMACT = 5 - extract_lns_code(DREAMACT_raw),
+    AGE = as.numeric(AGE),
+    RACE1,
+    HHINC = extract_lns_code(HHINC_raw)
+  ) %>%
+  dplyr::mutate(
+    CULTURAL_IDENTITY = rowMeans(
+      cbind(RGIDENT, LAIDENT),
+      na.rm = TRUE
+    ),
+    CULTURAL_IDENTITY = dplyr::if_else(
+      is.nan(CULTURAL_IDENTITY),
+      NA_real_,
+      CULTURAL_IDENTITY
+    )
+  ) %>%
+  dplyr::select(
+    CASE_ID,
+    GEN_STATUS,
+    AMERICAN,
+    CULTURAL_IDENTITY,
+    KEEPSPAN,
+    DISTINCT,
+    LEARNENG,
+    BLEND,
+    VOTE_PREF,
+    SAYSO,
+    INCSUPP,
+    HEALTH,
+    DREAMACT,
+    AGE,
+    RACE1,
+    HHINC
+  )
+
+cluster_variables <- c(
+  "AMERICAN",
+  "CULTURAL_IDENTITY",
+  "KEEPSPAN",
+  "DISTINCT",
+  "LEARNENG"
+)
+
+documented_ranges <- tibble::tibble(
+  variable = cluster_variables,
+  minimum = c(1, 1, 1, 1, 1),
+  maximum = c(4, 4, 4, 3, 4)
+)
+
+out_of_range <- vapply(
+  seq_len(nrow(documented_ranges)),
+  function(i) {
+    variable <- documented_ranges$variable[[i]]
+    values <- lns_indicators[[variable]]
+    any(
+      values < documented_ranges$minimum[[i]] |
+        values > documented_ranges$maximum[[i]],
+      na.rm = TRUE
+    )
+  },
+  logical(1)
+)
+
+if (any(out_of_range)) {
+  stop(
+    "At least one indicator contains values outside its documented scale: ",
+    paste(documented_ranges$variable[out_of_range], collapse = ", "),
+    call. = FALSE
+  )
+}
+```
+
+```{r}
+#| label: missingness-before-imputation
+
+missingness_before <- tibble::tibble(
+  variable = cluster_variables,
+  missing = vapply(
+    lns_indicators[cluster_variables],
+    function(x) sum(is.na(x)),
+    integer(1)
+  ),
+  percent = 100 * missing / nrow(lns_indicators)
+)
+
+knitr::kable(
+  missingness_before,
+  digits = 2,
+  caption = "Indicator missingness before imputation.",
+  col.names = c("Indicator", "Missing", "Percent"),
+  booktabs = TRUE
+)
+```
+
+## Predictive mean matching and checks
+
+```{r}
+#| label: impute-indicators
+
+imputation_data <- lns_indicators %>%
+  dplyr::select(
+    CULTURAL_IDENTITY,
+    AMERICAN,
+    DISTINCT,
+    BLEND,
+    VOTE_PREF,
+    SAYSO,
+    INCSUPP,
+    HEALTH,
+    DREAMACT,
+    AGE,
+    RACE1,
+    HHINC
+  )
+
+if (any(vapply(imputation_data, function(x) all(is.na(x)), logical(1)))) {
+  entirely_missing <- names(imputation_data)[
+    vapply(imputation_data, function(x) all(is.na(x)), logical(1))
+  ]
+  stop(
+    "The following indicators are entirely missing after recoding: ",
+    paste(entirely_missing, collapse = ", "),
+    ". Inspect their raw value labels.",
+    call. = FALSE
+  )
+}
+
+if (anyNA(imputation_data)) {
+  set.seed(imputation_seed)
+
+  imputation_model <- mice::mice(
+    imputation_data,
+    m = 5L,
+    maxit = 20L,
+    method = "pmm",
+    seed = imputation_seed,
+    printFlag = FALSE
+  )
+
+  completed_indicators <- mice::complete(imputation_model, action = 1L)
+} else {
+  imputation_model <- NULL
+  completed_indicators <- imputation_data
+}
+
+lns_clean <- lns_indicators %>%
+  dplyr::select(CASE_ID, GEN_STATUS, dplyr::all_of(cluster_variables))
+
+completed_cluster_variables <- intersect(
+  cluster_variables,
+  names(completed_indicators)
+)
+
+lns_clean[completed_cluster_variables] <-
+  completed_indicators[completed_cluster_variables]
+```
+
+```{r}
+#| label: validate-output
+
+if (nrow(lns_clean) != nrow(lns_sample)) {
+  stop("The number of observations changed during preprocessing.", call. = FALSE)
+}
+
+if (anyDuplicated(lns_clean$CASE_ID)) {
+  stop("CASE_ID is not unique in the completed dataset.", call. = FALSE)
+}
+
+if (anyNA(lns_clean[cluster_variables])) {
+  stop("Missing indicator values remain after imputation.", call. = FALSE)
+}
+
+if (any(!is.finite(as.matrix(lns_clean[cluster_variables])))) {
+  stop("Nonfinite indicator values remain after imputation.", call. = FALSE)
+}
+
+completed_out_of_range <- vapply(
+  seq_len(nrow(documented_ranges)),
+  function(i) {
+    variable <- documented_ranges$variable[[i]]
+    values <- lns_clean[[variable]]
+    any(
+      values < documented_ranges$minimum[[i]] |
+        values > documented_ranges$maximum[[i]]
+    )
+  },
+  logical(1)
+)
+
+if (any(completed_out_of_range)) {
+  stop(
+    "Imputation produced values outside the documented scale for: ",
+    paste(
+      documented_ranges$variable[completed_out_of_range],
+      collapse = ", "
+    ),
+    call. = FALSE
+  )
+}
+
+output_summary <- tibble::tibble(
+  quantity = c(
+    "Eligible respondents",
+    "Clustering indicators",
+    "Missing indicator values",
+    "Distinct response profiles"
+  ),
+  value = c(
+    nrow(lns_clean),
+    length(cluster_variables),
+    sum(is.na(lns_clean[cluster_variables])),
+    nrow(unique(lns_clean[cluster_variables]))
+  )
+)
+
+observed_ranges <- documented_ranges %>%
+  dplyr::mutate(
+    observed_minimum = vapply(
+      lns_clean[variable],
+      min,
+      numeric(1)
+    ),
+    observed_maximum = vapply(
+      lns_clean[variable],
+      max,
+      numeric(1)
+    ),
+    unique_values = vapply(
+      lns_clean[variable],
+      dplyr::n_distinct,
+      integer(1)
+    )
+  )
+
+knitr::kable(
+  output_summary,
+  caption = "Validated analysis sample.",
+  col.names = c("Quantity", "Value"),
+  booktabs = TRUE
+)
+
+knitr::kable(
+  observed_ranges,
+  digits = 2,
+  caption = "Documented and observed indicator ranges.",
+  col.names = c(
+    "Indicator",
+    "Documented min.",
+    "Documented max.",
+    "Observed min.",
+    "Observed max.",
+    "Unique values"
+  ),
+  booktabs = TRUE
+)
+```
+
+## Standardized indicators
+
+```{r}
+#| label: clustering-matrix
+
+VARS5 <- c("AMERICAN", "CULTURAL_IDENTITY", "KEEPSPAN", "DISTINCT", "LEARNENG")
+
+clust_data <- lns_clean %>%
+  dplyr::select(dplyr::all_of(VARS5)) %>%
+  drop_na() %>%
+  scale() %>%
+  as.data.frame()
+
+clust_matrix <- as.matrix(clust_data)
+
+stopifnot(nrow(clust_matrix) == nrow(lns_clean), ncol(clust_matrix) == 5L)
+cat("Rows used (complete on VARS5):", nrow(clust_matrix), "\n")
+cat("Variables:", paste(VARS5, collapse = ", "), "\n")
+```
+
+## K-means
+
+```{r}
+#| label: kmeans-analysis
+
+k_range <- 2:5
+
+km_wcss <- numeric(length(k_range))
+km_sil <- numeric(length(k_range))
+km_ch <- numeric(length(k_range))
+km_sizes <- list()
+km_models <- list()
+
+for (i in seq_along(k_range)) {
+  k <- k_range[i]
+  set.seed(2500)
+  km <- kmeans(clust_matrix, centers = k, nstart = 25)
+
+  km_wcss[i] <- km$tot.withinss
+  km_sil[i] <- mean(cluster::silhouette(km$cluster, dist(clust_matrix))[, 3])
+  km_ch[i] <- fpc::calinhara(clust_matrix, km$cluster)
+  km_sizes[[i]] <- km$size
+  km_models[[i]] <- km
+}
+
+kmeans_metrics <- tibble(
+  k = k_range,
+  WCSS = round(km_wcss, 2),
+  Silhouette = round(km_sil, 4),
+  Calinski_Harabasz = round(km_ch, 2)
+)
+
+knitr::kable(kmeans_metrics, caption = "K-Means Performance Metrics")
+```
+
+```{r}
+#| label: kmeans-elbow-plot
+
+ggplot(kmeans_metrics, aes(x = k, y = WCSS)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = k_range) +
+  labs(title = "K-Means: Elbow Plot",
+       x = "Number of Clusters (k)",
+       y = "Within-Cluster Sum of Squares") +
+  theme_minimal()
+```
+
+```{r}
+#| label: kmeans-sizes
+
+for (i in seq_along(k_range)) {
+  cat("k =", k_range[i], ":", km_sizes[[i]], "\n")
+}
+```
+
+## Gaussian mixture model (EEV)
+
+```{r}
+#| label: gmm-analysis
+
+gmm_bic <- numeric(length(k_range))
+gmm_sil <- numeric(length(k_range))
+gmm_ch <- numeric(length(k_range))
+gmm_loglik <- numeric(length(k_range))
+gmm_sizes <- list()
+gmm_models <- list()
+
+for (i in seq_along(k_range)) {
+  k <- k_range[i]
+  set.seed(2500)
+  gm <- Mclust(clust_matrix, G = k, modelNames = "EEV")
+
+  gmm_bic[i] <- gm$bic
+  gmm_loglik[i] <- gm$loglik
+  gmm_sil[i] <- mean(cluster::silhouette(gm$classification, dist(clust_matrix))[, 3])
+  gmm_ch[i] <- fpc::calinhara(clust_matrix, gm$classification)
+  gmm_sizes[[i]] <- as.vector(table(gm$classification))
+  gmm_models[[i]] <- gm
+}
+
+gmm_metrics <- tibble(
+  k = k_range,
+  BIC = round(gmm_bic, 2),
+  LogLik = round(gmm_loglik, 2),
+  Silhouette = round(gmm_sil, 4),
+  Calinski_Harabasz = round(gmm_ch, 2)
+)
+
+knitr::kable(gmm_metrics, caption = "GMM (EEV) Performance Metrics")
+```
+
+```{r}
+#| label: gmm-sizes
+
+for (i in seq_along(k_range)) {
+  cat("k =", k_range[i], ":", gmm_sizes[[i]], "\n")
+}
+```
+
+```{r}
+#| label: gmm-k4-detail
+
+gmm_k4 <- gmm_models[[3]]
+knitr::kable(data.frame(LogLik = gmm_k4$loglik, BIC = gmm_k4$bic, ICL = gmm_k4$icl), digits = 2, caption = "Four-component EEV fit")
+```
+
+## Fuzzy c-means
+
+```{r}
+#| label: fcm-analysis
+
+fcm_sil <- numeric(length(k_range))
+fcm_ch <- numeric(length(k_range))
+fcm_fpc <- numeric(length(k_range))
+fcm_sizes <- list()
+fcm_models <- list()
+
+for (i in seq_along(k_range)) {
+  k <- k_range[i]
+  set.seed(2500)
+  fc <- cmeans(clust_matrix, centers = k, m = 2, iter.max = 100)
+
+  hard_clusters <- fc$cluster
+  fcm_sil[i] <- mean(cluster::silhouette(hard_clusters, dist(clust_matrix))[, 3])
+  fcm_ch[i] <- fpc::calinhara(clust_matrix, hard_clusters)
+  fcm_fpc[i] <- sum(fc$membership^2) / nrow(clust_matrix)
+  fcm_sizes[[i]] <- as.vector(table(hard_clusters))
+  fcm_models[[i]] <- fc
+}
+
+fcm_metrics <- tibble(
+  k = k_range,
+  Silhouette = round(fcm_sil, 4),
+  Calinski_Harabasz = round(fcm_ch, 2),
+  FPC = round(fcm_fpc, 4)
+)
+
+knitr::kable(fcm_metrics, caption = "Fuzzy C-Means Performance Metrics")
+```
+
+```{r}
+#| label: fcm-sizes
+
+for (i in seq_along(k_range)) {
+  cat("k =", k_range[i], ":", fcm_sizes[[i]], "\n")
+}
+```
+
+## Ward hierarchical clustering
+
+```{r}
+#| label: hclust-analysis
+
+dist_matrix <- dist(clust_matrix, method = "euclidean")
+
+set.seed(2500)
+hc <- hclust(dist_matrix, method = "ward.D2")
+
+hc_sil <- numeric(length(k_range))
+hc_ch <- numeric(length(k_range))
+hc_sizes <- list()
+hc_clusters <- list()
+
+for (i in seq_along(k_range)) {
+  k <- k_range[i]
+  clusters <- cutree(hc, k = k)
+
+  hc_sil[i] <- mean(cluster::silhouette(clusters, dist_matrix)[, 3])
+  hc_ch[i] <- fpc::calinhara(clust_matrix, clusters)
+  hc_sizes[[i]] <- as.vector(table(clusters))
+  hc_clusters[[i]] <- clusters
+}
+
+hc_metrics <- tibble(
+  k = k_range,
+  Silhouette = round(hc_sil, 4),
+  Calinski_Harabasz = round(hc_ch, 2)
+)
+
+knitr::kable(hc_metrics, caption = "Hierarchical Clustering Performance Metrics")
+```
+
+```{r}
+#| label: hclust-sizes
+
+for (i in seq_along(k_range)) {
+  cat("k =", k_range[i], ":", hc_sizes[[i]], "\n")
+}
+```
+
+## DBSCAN
+
+```{r}
+#| label: dbscan-eps
+#| fig-height: 4
+
+dbscan::kNNdistplot(clust_matrix, k = 5)
+abline(h = 1.5, col = "red", lty = 2)
+title(main = "Distance to the fifth nearest neighbor")
+```
+
+```{r}
+#| label: dbscan-analysis
+
+eps_range <- c(1.0, 1.25, 1.5, 1.75, 2.0)
+minPts <- 5
+
+db_n_clusters <- numeric(length(eps_range))
+db_n_noise <- numeric(length(eps_range))
+db_pct_noise <- numeric(length(eps_range))
+db_sil <- numeric(length(eps_range))
+
+for (i in seq_along(eps_range)) {
+  eps <- eps_range[i]
+  set.seed(2500)
+  db <- dbscan::dbscan(clust_matrix, eps = eps, minPts = minPts)
+
+  db_n_clusters[i] <- length(unique(db$cluster[db$cluster > 0]))
+  db_n_noise[i] <- sum(db$cluster == 0)
+  db_pct_noise[i] <- round(db_n_noise[i] / nrow(clust_matrix) * 100, 1)
+
+  if (db_n_clusters[i] >= 2 && db_n_noise[i] < nrow(clust_matrix)) {
+    non_noise <- db$cluster > 0
+    db_sil[i] <- mean(cluster::silhouette(db$cluster[non_noise],
+                                  dist(clust_matrix[non_noise, ]))[, 3])
+  } else {
+    db_sil[i] <- NA
+  }
+}
+
+dbscan_metrics <- tibble(
+  eps = eps_range,
+  Clusters = db_n_clusters,
+  Noise = db_n_noise,
+  Pct_Noise = db_pct_noise,
+  Silhouette = round(db_sil, 4)
+)
+
+knitr::kable(dbscan_metrics, caption = "DBSCAN Results by eps (minPts = 5)")
+```
+
+## Comparison across algorithms
+
+```{r}
+#| label: comparison-silhouette
+
+sil_comparison <- tibble(
+  Method = c("K-Means", "GMM (EEV)", "Fuzzy C-Means", "Hierarchical"),
+  `k=2` = round(c(km_sil[1], gmm_sil[1], fcm_sil[1], hc_sil[1]), 4),
+  `k=3` = round(c(km_sil[2], gmm_sil[2], fcm_sil[2], hc_sil[2]), 4),
+  `k=4` = round(c(km_sil[3], gmm_sil[3], fcm_sil[3], hc_sil[3]), 4),
+  `k=5` = round(c(km_sil[4], gmm_sil[4], fcm_sil[4], hc_sil[4]), 4)
+)
+
+knitr::kable(sil_comparison, caption = "Silhouette Scores by Method and k")
+```
+
+```{r}
+#| label: comparison-ch
+
+ch_comparison <- tibble(
+  Method = c("K-Means", "GMM (EEV)", "Fuzzy C-Means", "Hierarchical"),
+  `k=2` = round(c(km_ch[1], gmm_ch[1], fcm_ch[1], hc_ch[1]), 2),
+  `k=3` = round(c(km_ch[2], gmm_ch[2], fcm_ch[2], hc_ch[2]), 2),
+  `k=4` = round(c(km_ch[3], gmm_ch[3], fcm_ch[3], hc_ch[3]), 2),
+  `k=5` = round(c(km_ch[4], gmm_ch[4], fcm_ch[4], hc_ch[4]), 2)
+)
+
+knitr::kable(ch_comparison, caption = "Calinski-Harabasz Index by Method and k (higher = better)")
+```
+
+```{r}
+#| label: comparison-sizes-k4
+
+sizes_k4 <- tibble(
+  Method = c("K-Means", "GMM (EEV)", "Fuzzy C-Means", "Hierarchical"),
+  Silhouette = round(c(km_sil[3], gmm_sil[3], fcm_sil[3], hc_sil[3]), 4),
+  CH_Index = round(c(km_ch[3], gmm_ch[3], fcm_ch[3], hc_ch[3]), 2),
+  C1 = c(km_sizes[[3]][1], gmm_sizes[[3]][1], fcm_sizes[[3]][1], hc_sizes[[3]][1]),
+  C2 = c(km_sizes[[3]][2], gmm_sizes[[3]][2], fcm_sizes[[3]][2], hc_sizes[[3]][2]),
+  C3 = c(km_sizes[[3]][3], gmm_sizes[[3]][3], fcm_sizes[[3]][3], hc_sizes[[3]][3]),
+  C4 = c(km_sizes[[3]][4], gmm_sizes[[3]][4], fcm_sizes[[3]][4], hc_sizes[[3]][4])
+)
+
+knitr::kable(sizes_k4, caption = "k=4 Solution: Performance and Cluster Sizes")
+```
+
+```{r}
+#| label: silhouette-comparison-plot
+#| fig-height: 5
+
+sil_long <- tibble(
+  k = rep(k_range, 4),
+  Method = rep(c("K-Means", "GMM (EEV)", "Fuzzy C-Means", "Hierarchical"),
+               each = length(k_range)),
+  Silhouette = c(km_sil, gmm_sil, fcm_sil, hc_sil)
+)
+
+ggplot(sil_long, aes(x = k, y = Silhouette, color = Method, shape = Method)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = k_range) +
+  labs(title = "Silhouette Score Comparison Across Methods",
+       x = "Number of Clusters (k)",
+       y = "Silhouette Score") +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.text = element_text(size = 8))
+```
+
+## Standardized means for four clusters
+
+```{r}
+#| label: kmeans-means
+
+km_means <- aggregate(clust_matrix,
+                      by = list(Cluster = km_models[[3]]$cluster),
+                      FUN = mean) %>%
+  mutate(across(where(is.numeric), ~round(., 3)))
+
+knitr::kable(km_means, col.names = c("Cluster", "American", "Cultural ID", "Spanish", "Distinct", "English"), caption = "K-Means Cluster Means (k=4)")
+```
+
+```{r}
+#| label: gmm-means
+
+gmm_means <- aggregate(clust_matrix,
+                       by = list(Cluster = gmm_models[[3]]$classification),
+                       FUN = mean) %>%
+  mutate(across(where(is.numeric), ~round(., 3)))
+
+knitr::kable(gmm_means, col.names = c("Cluster", "American", "Cultural ID", "Spanish", "Distinct", "English"), caption = "GMM (EEV) Cluster Means (k=4)")
+```
+
+```{r}
+#| label: hc-means
+
+hc_means <- aggregate(clust_matrix,
+                      by = list(Cluster = hc_clusters[[3]]),
+                      FUN = mean) %>%
+  mutate(across(where(is.numeric), ~round(., 3)))
+
+knitr::kable(hc_means, col.names = c("Cluster", "American", "Cultural ID", "Spanish", "Distinct", "English"), caption = "Hierarchical Cluster Means (k=4)")
+```
+
+## Cluster means by algorithm
+
+```{r}
+#| label: means-heatmap
+#| fig-height: 7
+
+km_means_long <- km_means %>%
+  pivot_longer(cols = all_of(VARS5), names_to = "Variable", values_to = "Mean") %>%
+  mutate(Method = "K-Means", Label = paste0("KM-C", Cluster))
+
+gmm_means_long <- gmm_means %>%
+  pivot_longer(cols = all_of(VARS5), names_to = "Variable", values_to = "Mean") %>%
+  mutate(Method = "GMM", Label = paste0("GMM-C", Cluster))
+
+hc_means_long <- hc_means %>%
+  pivot_longer(cols = all_of(VARS5), names_to = "Variable", values_to = "Mean") %>%
+  mutate(Method = "HC", Label = paste0("HC-C", Cluster))
+
+all_means_long <- bind_rows(km_means_long, gmm_means_long, hc_means_long)
+
+ggplot(all_means_long, aes(x = Variable, y = Label, fill = Mean)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(Mean, 2)), size = 3) +
+  scale_fill_gradient2(low = "steelblue", mid = "white", high = "firebrick",
+                       midpoint = 0, limits = c(-1.5, 1.5), oob = scales::squish) +
+  labs(title = "Cluster Means Comparison (k=4)",
+       subtitle = "KM = K-Means, GMM = Gaussian Mixture Model, HC = Hierarchical",
+       x = "Variable (Standardized)",
+       y = "") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Software
+
+```{r}
+#| label: session-information
+print(R.version.string)
+knitr::kable(data.frame(Package = needed,
+                      Version = vapply(needed, function(p) as.character(packageVersion(p)), character(1))),
+             row.names = FALSE, caption = "R packages used in the analysis")
+```
