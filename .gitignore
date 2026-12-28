@@ -1,0 +1,6 @@
+# This repository distributes source only. Keep inputs, cached files and outputs local.
+/*
+!/.gitignore
+!/README.md
+!/acculturation-cluster.Rproj
+!/cluster-analysis.qmd
